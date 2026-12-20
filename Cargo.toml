@@ -8,6 +8,7 @@ description = "YouTube Live Translator — lecteur Rust (Slint + mpv) façon VLC
 [dependencies]
 slint = { version = "1.18", features = ["unstable-winit-030"] }
 libmpv2 = { version = "6", features = ["render"] }
+libmpv2-sys = "4" # mpv_request_log_messages, absent de libmpv2
 anyhow = "1"
 dirs = "6"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "query", "form"] }
@@ -27,6 +28,9 @@ strip = true
 # calcul CPU ailleurs.
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "NSResponder", "NSView", "NSWindow", "objc2-core-foundation"] }
 ct2rs = { version = "0.10", features = ["accelerate"] }
 whisper-rs = { version = "0.16", features = ["metal"] }
 

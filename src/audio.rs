@@ -189,10 +189,19 @@ pub async fn stream_hls(http: &reqwest::Client, playlist_url: &str, mut sink: im
 
 async fn fetch(http: reqwest::Client, url: String) -> Result<bytes::Bytes> {
     let mut last = anyhow!("segment inaccessible");
-    for _ in 0..3 {
-        match http.get(&url).send().await.and_then(|r| r.error_for_status()) {
-            Ok(r) => return Ok(r.bytes().await?),
-            Err(e) => last = e.into(),
+    // Attente croissante (0,5 s → 8 s) : une courte coupure réseau ne doit pas faire perdre
+    // une longue transcription.
+    for attempt in 0..6u32 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(500 << (attempt - 1))).await;
+        }
+        let get = async {
+            let resp = http.get(&url).timeout(std::time::Duration::from_secs(30)).send().await?.error_for_status()?;
+            resp.bytes().await
+        };
+        match get.await {
+            Ok(data) => return Ok(data),
+            Err(e) => last = e.without_url().into(),
         }
     }
     Err(last)

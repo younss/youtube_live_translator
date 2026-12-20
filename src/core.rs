@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow, bail};
@@ -102,6 +103,23 @@ fn default_model() -> String {
 /// Publie les sous-titres déjà prêts pendant que le travail continue (affichage progressif).
 pub type Publish = Arc<dyn Fn(Vec<Cue>) + Send + Sync>;
 
+/// Exécute l'action quand la valeur est détruite, y compris quand sa tâche tokio est annulée :
+/// c'est ce qui arrête les calculs lancés dans `spawn_blocking`, que tokio n'interrompt pas.
+struct OnDrop<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+/// Drapeau d'annulation levé quand la garde renvoyée est détruite.
+fn cancel_flag() -> (Arc<AtomicBool>, OnDrop<impl FnMut()>) {
+    let flag = Arc::new(AtomicBool::new(false));
+    let f = flag.clone();
+    (flag, OnDrop(move || f.store(true, Ordering::Relaxed)))
+}
+
 /// État partagé du moteur (bon marché à cloner).
 #[derive(Clone)]
 pub struct AppState {
@@ -111,8 +129,8 @@ pub struct AppState {
     transcribing: Arc<Mutex<HashMap<String, Hub>>>,
     /// Position de lecture de chaque vidéo (ms), pour transcrire d'abord la zone regardée.
     playheads: Arc<Mutex<HashMap<String, whisper::Playhead>>>,
-    /// Jobs en cours : (vidéo, clé de transcription, poignée pour l'annuler).
-    running: Arc<Mutex<Vec<(String, String, tokio::task::AbortHandle)>>>,
+    /// Job en cours : un seul à la fois, le suivant l'annule.
+    running: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
     rt: tokio::runtime::Handle,
     pub cache_dir: PathBuf,
     config_path: PathBuf,
@@ -217,8 +235,8 @@ impl AppState {
     }
 
     /// Lance la génération des sous-titres. `publish` reçoit les sous-titres déjà prêts,
-    /// `done` le résultat final. Les jobs devenus inutiles (autre vidéo, autre source)
-    /// sont annulés, ainsi que leur transcription.
+    /// `done` le résultat final. Le job précédent est annulé ; sa transcription continue si
+    /// elle sert aussi au nouveau (même vidéo, même source, seule la langue cible change).
     pub fn start_job(
         &self,
         req: JobReq,
@@ -231,14 +249,8 @@ impl AppState {
             return;
         };
         let tkey = transcript_key(&video, &req);
-        {
-            let mut running = self.running.lock().unwrap();
-            running.retain(|(_, _, h)| !h.is_finished());
-            for (v, k, h) in running.iter() {
-                if *v != video || *k != tkey {
-                    h.abort();
-                }
-            }
+        if let Some(previous) = self.running.lock().unwrap().take() {
+            previous.abort();
         }
         self.transcribing.lock().unwrap().retain(|k, h| {
             let keep = h.video == video && *k == tkey;
@@ -252,7 +264,7 @@ impl AppState {
             let outcome = run_pipeline(&st, &req, progress, publish).await;
             done(outcome.map_err(|e| format!("{e:#}")));
         });
-        self.running.lock().unwrap().push((video, tkey, task.abort_handle()));
+        *self.running.lock().unwrap() = Some(task.abort_handle());
     }
 }
 
@@ -419,6 +431,7 @@ async fn run_pipeline(st: &AppState, req: &JobReq, progress: Progress, publish: 
                 let publish = publish.clone();
                 let groups2 = groups.clone();
                 let nllb_name = nmt_model.clone();
+                let (cancel, _guard) = cancel_flag();
                 let out = tokio::task::spawn_blocking(move || {
                     // Chaque lot traduit est publié tout de suite : l'affichage commence en ~1 s.
                     let on_chunk = |done: &[String]| {
@@ -430,7 +443,7 @@ async fn run_pipeline(st: &AppState, req: &JobReq, progress: Progress, publish: 
                         ready.truncate(translated);
                         publish(ready);
                     };
-                    crate::nmt::translate_blocking(&models, &nllb_name, &lines, &src, &tgt, &sub, &on_chunk)
+                    crate::nmt::translate_blocking(&models, &nllb_name, &lines, &src, &tgt, &sub, &cancel, &on_chunk)
                 })
                 .await??;
                 for (g, t) in groups.iter().zip(&out) {
@@ -632,6 +645,14 @@ async fn whisper_pipeline(
     progress(0.2, "Connexion au flux audio…".into());
     let stream = Arc::new(whisper::PcmStream::default());
     let feeder = start_audio_feed(id.to_string(), work.to_path_buf(), stream.clone(), st.http.clone());
+    // À la fin comme en cas d'annulation : arrête le téléchargement ET la transcription.
+    let _guard = OnDrop({
+        let stream = stream.clone();
+        move || {
+            feeder.abort();
+            stream.cancel();
+        }
+    });
 
     let p = progress.clone();
     let tr_progress: Progress = Arc::new(move |f, s| p(0.2 + 0.4 * f, s));
@@ -640,7 +661,6 @@ async fn whisper_pipeline(
         whisper::transcribe_stream(&model, &s2, &source, duration, &tr_progress, live.as_ref(), &head)
     })
     .await;
-    feeder.abort();
     let (cues, lang) = result??;
     Ok((subs::merge_short(cues), lang))
 }
@@ -727,8 +747,9 @@ async fn follow_hub(
                     let lines: Vec<String> = groups.iter().map(|g| subs::group_text(&batch[g.clone()])).collect();
                     let ((models, nllb), src, tgt) = (dir.clone(), base(&src), target.to_string());
                     let quiet: Progress = Arc::new(|_, _| {});
+                    let (cancel, _guard) = cancel_flag();
                     if let Ok(Ok(texts)) = tokio::task::spawn_blocking(move || {
-                        crate::nmt::translate_blocking(&models, &nllb, &lines, &src, &tgt, &quiet, &|_| {})
+                        crate::nmt::translate_blocking(&models, &nllb, &lines, &src, &tgt, &quiet, &cancel, &|_| {})
                     })
                     .await
                     {
@@ -766,3 +787,23 @@ fn align(mut translated: Vec<Cue>, original: &[Cue]) -> Vec<Cue> {
     translated
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn aborting_a_task_raises_its_cancel_flag() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let (flag, _guard) = cancel_flag();
+            let _ = tx.send(flag);
+            std::future::pending::<()>().await;
+        });
+        let flag = rx.await.unwrap();
+        assert!(!flag.load(Ordering::Relaxed));
+        task.abort();
+        let _ = task.await;
+        assert!(flag.load(Ordering::Relaxed));
+    }
+}

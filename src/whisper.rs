@@ -161,6 +161,8 @@ struct PcmState {
     samples: Vec<i16>,
     done: bool,
     error: Option<String>,
+    /// Plus personne n'attend cette transcription (autre vidéo ouverte) : on arrête tout.
+    cancelled: bool,
 }
 
 impl PcmStream {
@@ -177,6 +179,17 @@ impl PcmStream {
         self.ready.notify_all();
     }
 
+    /// Arrête la transcription en cours (à la prochaine fenêtre de 30 s, soit 1 à 2 s).
+    /// Annuler la tâche tokio ne suffit pas : elle n'interrompt pas un `spawn_blocking`.
+    pub fn cancel(&self) {
+        self.state.lock().unwrap().cancelled = true;
+        self.ready.notify_all();
+    }
+
+    fn error(&self) -> Option<String> {
+        self.state.lock().unwrap().error.clone()
+    }
+
     pub fn len(&self) -> usize {
         self.state.lock().unwrap().samples.len()
     }
@@ -189,8 +202,11 @@ impl PcmStream {
     /// de `from..min(n, dispo)` ainsi que « le flux est-il terminé ».
     fn wait_slice(&self, from: usize, n: usize) -> Result<(Vec<f32>, bool)> {
         let mut st = self.state.lock().unwrap();
-        while st.samples.len() < n && !st.done {
+        while st.samples.len() < n && !st.done && !st.cancelled {
             st = self.ready.wait(st).unwrap();
+        }
+        if st.cancelled {
+            bail!("transcription annulée");
         }
         if let Some(e) = &st.error {
             if st.samples.len() <= from {
@@ -269,13 +285,36 @@ pub fn transcribe_stream(
 ) -> Result<(Vec<Cue>, Option<String>)> {
     progress(0.0, "Chargement de Whisper…".into());
     let ctx = load(model)?;
+    let result = transcribe_with(&ctx, stream, lang, duration, progress, live, playhead);
+    // Whisper ne sert qu'une fois par vidéo (la transcription est ensuite en cache) : on libère
+    // le modèle tout de suite, même après une erreur ou une annulation, sauf si une autre
+    // transcription s'en sert.
+    drop(ctx);
+    if let Ok(mut guard) = MODEL.lock() {
+        if guard.as_ref().is_some_and(|(_, c)| Arc::strong_count(c) == 1) {
+            *guard = None;
+        }
+    }
+    crate::release_memory();
+    result
+}
+
+fn transcribe_with(
+    ctx: &WhisperContext,
+    stream: &PcmStream,
+    lang: &str,
+    duration: Option<f64>,
+    progress: &Progress,
+    live: Option<&Live>,
+    playhead: &Playhead,
+) -> Result<(Vec<Cue>, Option<String>)> {
     let mut detected = None;
     let lang = if lang == "auto" {
         progress(0.0, "Détection de la langue…".into());
         // 40 s suffisent ; on évite les 10 premières, souvent instrumentales.
         let (pcm, _) = stream.wait_slice(0, 40 * RATE)?;
         let skip = if pcm.len() > 20 * RATE { 10 * RATE } else { 0 };
-        detected = detect_language(&ctx, &pcm[skip..]);
+        detected = detect_language(ctx, &pcm[skip..]);
         if let (Some(live), Some(l)) = (live, &detected) {
             (live.on_language)(l.clone());
         }
@@ -302,6 +341,11 @@ pub fn transcribe_stream(
         // Terminé seulement quand TOUT l'audio est couvert, du début à la fin (et pas dès que
         // la zone de lecture l'est : sinon, tête de lecture en fin de vidéo = rien de transcrit).
         if done && fill >= avail {
+            // Flux coupé en route : surtout ne pas rendre (et mettre en cache) une transcription
+            // incomplète comme si elle était finie.
+            if let Some(e) = stream.error() {
+                bail!("audio interrompu à {} min, sous-titres incomplets : cliquez sur GÉNÉRER pour réessayer ({e})", avail / RATE / 60);
+            }
             break;
         }
         let pos = match head.map(|h| (h, covered.first_gap(h))) {
@@ -328,7 +372,7 @@ pub fn transcribe_stream(
         }
         let touches_done = pos + pcm.len() >= limit && limit < pos + WINDOW;
         let base = pos as f64 / RATE as f64;
-        let segs = run_pass(&ctx, &pcm, &lang, 0.0, None, None, None)?;
+        let segs = run_pass(ctx, &pcm, &lang, 0.0, None, None, None)?;
         let slice_end = pcm.len() as f64 / RATE as f64;
         // Hors fin de flux (ou bord d'une zone déjà faite), on garde la fin pour la fenêtre
         // suivante : un segment qui touche la limite est peut-être coupé au milieu d'un mot.
@@ -365,13 +409,6 @@ pub fn transcribe_stream(
     }
     cues.sort_by(|a, b| a.start.total_cmp(&b.start));
     cues.dedup_by(|b, a| (b.start - a.start).abs() < 0.2 && b.orig == a.orig);
-    // Whisper ne sert qu'une fois par vidéo (la transcription est ensuite en cache) :
-    // on libère le modèle tout de suite. Un job concurrent garde sa copie `Arc` jusqu'à sa fin.
-    drop(ctx);
-    if let Ok(mut guard) = MODEL.lock() {
-        *guard = None;
-    }
-    crate::release_memory();
     Ok((cues, detected))
 }
 
@@ -402,7 +439,26 @@ mod tests {
 
 #[cfg(test)]
 mod scheduler_tests {
-    use super::Covered;
+    use super::{Covered, PcmStream};
+
+    #[test]
+    fn cancel_wakes_a_waiting_transcription() {
+        let s = std::sync::Arc::new(PcmStream::default());
+        let s2 = s.clone();
+        let t = std::thread::spawn(move || s2.wait_slice(0, 100).is_err());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        s.cancel();
+        assert!(t.join().unwrap());
+    }
+
+    #[test]
+    fn stream_error_is_kept_with_partial_audio() {
+        let s = PcmStream::default();
+        s.push(&[0.0; 10]);
+        s.finish(Some("coupé".into()));
+        assert_eq!(s.wait_slice(0, 100).unwrap().0.len(), 10);
+        assert_eq!(s.error().as_deref(), Some("coupé"));
+    }
 
     #[test]
     fn covered_merges_and_finds_gaps() {

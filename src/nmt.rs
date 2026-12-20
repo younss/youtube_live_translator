@@ -10,6 +10,7 @@
 //! que la première (ou la dernière) phrase d'une ligne qui en contient plusieurs.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -265,17 +266,28 @@ fn options() -> TranslationOptions<String, String> {
 
 const BATCH: usize = 16;
 
+/// Le résultat n'intéresse plus personne (autre langue, autre vidéo) : on rend le moteur tout
+/// de suite au lieu de finir la traduction.
+fn check(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        bail!("traduction annulée");
+    }
+    Ok(())
+}
+
 fn nllb_translate(
     dir: &Path,
     sentences: &[String],
     source: &str,
     target: &str,
     progress: &Progress,
+    cancel: &AtomicBool,
     on_batch: &mut dyn FnMut(&[String]),
 ) -> Result<Vec<String>> {
     let src = nllb_code(source).ok_or_else(|| anyhow!("langue source inconnue : choisissez-la dans « DE »"))?;
     let tgt = nllb_code(target).ok_or_else(|| anyhow!("langue cible non supportée : {target}"))?;
     let mut guard = NLLB.lock().map_err(|_| anyhow!("moteur de traduction indisponible"))?;
+    check(cancel)?; // annulé pendant l'attente du verrou
     if guard.as_ref().is_none_or(|(d, _, _)| d != dir) {
         *guard = None; // libère l'ancien modèle avant d'en charger un autre
         progress(0.0, "Chargement du modèle de traduction…".into());
@@ -288,6 +300,7 @@ fn nllb_translate(
     *source.lock().unwrap_or_else(|e| e.into_inner()) = src;
     let mut out = Vec::with_capacity(sentences.len());
     for chunk in sentences.chunks(BATCH) {
+        check(cancel)?;
         let prefixes = vec![vec![tgt.to_string()]; chunk.len()];
         let res = engine.translate_batch_with_target_prefix(chunk, &prefixes, &options(), None)?;
         if res.len() != chunk.len() {
@@ -299,8 +312,9 @@ fn nllb_translate(
     Ok(out)
 }
 
-fn opus_translate(dir: &Path, sentences: &[String], progress: &Progress, on_batch: &mut dyn FnMut(&[String])) -> Result<Vec<String>> {
+fn opus_translate(dir: &Path, sentences: &[String], progress: &Progress, cancel: &AtomicBool, on_batch: &mut dyn FnMut(&[String])) -> Result<Vec<String>> {
     let mut guard = OPUS.lock().map_err(|_| anyhow!("moteur OPUS indisponible"))?;
+    check(cancel)?;
     if guard.as_ref().is_none_or(|(d, _)| d != dir) {
         progress(0.0, "Chargement du modèle turc (OPUS-MT)…".into());
         let tokenizer = MarianTokenizer {
@@ -312,6 +326,7 @@ fn opus_translate(dir: &Path, sentences: &[String], progress: &Progress, on_batc
     let (_, engine) = guard.as_ref().unwrap();
     let mut out = Vec::with_capacity(sentences.len());
     for chunk in sentences.chunks(BATCH) {
+        check(cancel)?;
         let res = engine.translate_batch(chunk, &options(), None)?;
         if res.len() != chunk.len() {
             bail!("le moteur OPUS a renvoyé {} lignes au lieu de {}", res.len(), chunk.len());
@@ -332,9 +347,12 @@ pub fn translate_blocking(
     source: &str,
     target: &str,
     progress: &Progress,
+    cancel: &AtomicBool,
     on_chunk: &dyn Fn(&[String]),
 ) -> Result<Vec<String>> {
     start_idle_reaper();
+    // Aussi au début : après une annulation ou une erreur, le modèle doit quand même être libéré.
+    *LAST_USE.lock().unwrap() = Some(std::time::Instant::now());
     // Phrases à plat + nombre de phrases par ligne, pour recoller ensuite.
     let split: Vec<Vec<String>> = lines.iter().map(|l| split_sentences(l)).collect();
     let flat: Vec<String> = split.iter().flatten().cloned().collect();
@@ -364,7 +382,7 @@ pub fn translate_blocking(
                     on_chunk(&rejoin(done));
                 }
             };
-            let english = opus_translate(&dir, &flat, progress, &mut step1)?;
+            let english = opus_translate(&dir, &flat, progress, cancel, &mut step1)?;
             if target == "en" {
                 english
             } else {
@@ -372,7 +390,7 @@ pub fn translate_blocking(
                     progress(0.5 + 0.5 * done.len() as f32 / total as f32, format!("Traduction anglais → {target} (NLLB) {}/{}", done.len(), total));
                     on_chunk(&rejoin(done));
                 };
-                nllb_translate(&nllb_dir, &english, "en", target, progress, &mut step2)?
+                nllb_translate(&nllb_dir, &english, "en", target, progress, cancel, &mut step2)?
             }
         }
         None => {
@@ -380,7 +398,7 @@ pub fn translate_blocking(
                 progress(done.len() as f32 / total as f32, format!("Traduction locale {}/{}", done.len(), total));
                 on_chunk(&rejoin(done));
             };
-            nllb_translate(&nllb_dir, &flat, source, target, progress, &mut step)?
+            nllb_translate(&nllb_dir, &flat, source, target, progress, cancel, &mut step)?
         }
     };
     *LAST_USE.lock().unwrap() = Some(std::time::Instant::now());

@@ -158,6 +158,11 @@ struct App {
     margins: [f64; 4],
     last_title: String,
     was_eof: bool,
+    /// Position de lecture (s) de chaque vidéo commencée, pour reprendre où on s'était arrêté.
+    positions: std::collections::HashMap<String, f64>,
+    positions_saved: Option<std::time::Instant>,
+    /// Dernière erreur de yt-dlp relayée par mpv (la raison précise d'un échec de lecture).
+    mpv_log: String,
 }
 
 thread_local! {
@@ -199,6 +204,9 @@ fn new_mpv(prefs: &Prefs) -> Result<&'static Mpv> {
         Ok(())
     })
     .map_err(|e| anyhow::anyhow!("mpv : {e}"))?;
+    // Messages d'erreur seulement : ils donnent la raison d'un échec de lecture.
+    // SAFETY : contexte mpv valide et chaîne C statique.
+    unsafe { libmpv2_sys::mpv_request_log_messages(mpv.ctx.as_ptr(), c"error".as_ptr()) };
     Ok(Box::leak(Box::new(mpv)))
 }
 
@@ -208,6 +216,58 @@ fn ytdl_format(h: u32) -> String {
 
 fn watch_url(id: &str) -> String {
     format!("https://www.youtube.com/watch?v={id}")
+}
+
+/// Lit les événements de mpv : renvoie la raison si la vidéo demandée n'a pas pu être lue.
+fn drain_mpv_events(mpv: &Mpv) -> Option<String> {
+    use libmpv2::events::Event;
+    let mut failure = None;
+    while let Some(event) = mpv.wait_event(0.0) {
+        match event {
+            Ok(Event::StartFile) => {
+                with_app(|a| a.mpv_log.clear());
+                failure = None;
+            }
+            Ok(Event::LogMessage { text, .. }) if text.contains("ERROR:") => with_app(|a| a.mpv_log = text.trim().to_string()),
+            // libmpv2 ne signale ainsi que la fin d'un fichier sur une erreur.
+            Err(libmpv2::Error::Raw(code)) => failure = Some(playback_error(&with_app(|a| a.mpv_log.clone()), code)),
+            _ => {}
+        }
+    }
+    failure
+}
+
+/// Message lisible à partir de l'erreur de yt-dlp (« ERROR: [youtube] ID: raison »).
+fn playback_error(log: &str, code: i32) -> String {
+    let reason = log.split_once("ERROR:").map(|(_, r)| r.trim()).unwrap_or("");
+    let reason = match reason.strip_prefix("[youtube] ").and_then(|r| r.split_once(": ")) {
+        Some((_, r)) => r,
+        None => reason,
+    };
+    let low = reason.to_lowercase();
+    if low.contains("private video") {
+        "Cette vidéo est privée.".into()
+    } else if low.contains("confirm your age") {
+        "Cette vidéo est réservée aux adultes : YouTube demande une connexion.".into()
+    } else if low.contains("not a bot") {
+        "YouTube bloque temporairement les demandes (contrôle anti-robot). Réessayez plus tard.".into()
+    } else if low.contains("unavailable") || low.contains("not available") || low.contains("been removed") {
+        format!("Cette vidéo n'est pas disponible.\n{reason}")
+    } else if reason.is_empty() {
+        format!("Vérifiez la connexion Internet, puis cliquez sur recharger. Si cela continue, mettez yt-dlp à jour. (mpv {code})")
+    } else {
+        reason.to_string()
+    }
+}
+
+/// Position à retenir pour une vidéo, ou `None` s'il vaut mieux repartir du début (à peine
+/// commencée, presque finie, ou trop courte pour que ça serve).
+fn resume_point(t: f64, duration: f64) -> Option<f64> {
+    (duration > 120.0 && t > 30.0 && t < duration - 60.0).then_some(t)
+}
+
+fn save_positions() {
+    with_app(|a| save_json("positions.json", &a.positions));
 }
 
 /// Branche le rendu vidéo de mpv sous l'interface Slint et place l'image sur la zone « écran ».
@@ -277,6 +337,26 @@ fn place_video(ui: &AppWindow, mpv: &Mpv) {
             let _ = mpv.set_property(name, v);
         }
     }
+}
+
+/// Taille minimale de la fenêtre (`min-width` / `min-height` de l'interface).
+#[cfg(target_os = "macos")]
+const MIN_SIZE: (f64, f64) = (760.0, 560.0);
+
+/// Fenêtre AppKit de l'app, pour la déplacer nous-mêmes. `drag_window` (winit) confie le
+/// déplacement à macOS, qui avale le relâchement du clic : Slint croit alors la barre de titre
+/// toujours enfoncée et lui envoie tous les clics suivants (curseur et boutons morts).
+#[cfg(target_os = "macos")]
+fn ns_window(ui: &AppWindow) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    use slint::winit_030::{WinitWindowAccessor, winit};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    ui.window()
+        .with_winit_window(|win: &winit::window::Window| match win.window_handle().ok()?.as_raw() {
+            // SAFETY : la vue appartient à la fenêtre winit, vivante pendant cet appel (thread principal).
+            RawWindowHandle::AppKit(h) => unsafe { h.ns_view.cast::<objc2_app_kit::NSView>().as_ref() }.window(),
+            _ => None,
+        })
+        .flatten()
 }
 
 // ------------------------------------------------------------------ outils d'interface
@@ -433,7 +513,16 @@ impl Ctx {
         ui.set_sub_orig("".into());
         ui.set_has_video(true);
         let _ = self.mpv.set_property("pause", false);
-        let _ = self.mpv.command("loadfile", &[&watch_url(id)]);
+        ui.set_video_error("".into());
+        match with_app(|a| a.positions.get(id).copied()) {
+            Some(t) => {
+                let _ = self.mpv.command("loadfile", &[&watch_url(id), "replace", "-1", &format!("start={t:.1}")]);
+                toast(&ui, &format!("Reprise à {}", fmt_time(t)));
+            }
+            None => {
+                let _ = self.mpv.command("loadfile", &[&watch_url(id)]);
+            }
+        }
         // Génération automatique, sauf avec Claude (payant) où l'on attend un clic.
         if TRANSLATORS[ui.get_translator().clamp(0, 3) as usize] != "claude" {
             self.generate(false);
@@ -664,9 +753,33 @@ fn tick(ctx: &Ctx) {
         }
     }
 
-    // Whisper transcrit en priorité la zone regardée.
-    if let Some(v) = with_app(|a| a.video.clone()) {
+    if let Some(reason) = drain_mpv_events(mpv) {
+        if has_video {
+            ui.set_video_error(reason.into());
+        }
+    }
+
+    // Juste après un changement de vidéo, mpv peut encore donner la position de la précédente.
+    let current = with_app(|a| a.video.clone()).filter(|v| mpv.get_property::<String>("path").is_ok_and(|p| p == watch_url(v)));
+    if let (Some(v), Ok(t)) = (current, mpv.get_property::<f64>("time-pos")) {
+        // Whisper transcrit en priorité la zone regardée.
         ctx.core.set_playhead(&v, t);
+        if d > 0.0 {
+            let save = with_app(|a| {
+                match resume_point(t, d) {
+                    Some(t) => a.positions.insert(v, t),
+                    None => a.positions.remove(&v),
+                };
+                let due = !paused && a.positions_saved.is_none_or(|s| s.elapsed().as_secs() >= 5);
+                if due {
+                    a.positions_saved = Some(std::time::Instant::now());
+                }
+                due
+            });
+            if save {
+                save_positions();
+            }
+        }
     }
 
     // Sous-titre courant (recherche dichotomique ; les cues sont triées).
@@ -794,7 +907,10 @@ fn main() -> Result<()> {
     ui.set_sub_bg(prefs.sub_bg);
     ui.set_dual(prefs.dual);
     ui.set_subs_on(prefs.subs_on);
-    with_app(|a| a.playlist = load_json("playlist.json"));
+    with_app(|a| {
+        a.playlist = load_json("playlist.json");
+        a.positions = load_json("positions.json");
+    });
     refresh_playlist(&ui);
     refresh_transcript(&ui);
     refresh_status(&ui, &core);
@@ -1133,23 +1249,71 @@ fn main() -> Result<()> {
     });
 
     // --- fenêtre sans bordure (barre de titre Winamp)
+    #[cfg(not(target_os = "macos"))]
     use slint::winit_030::{WinitWindowAccessor, winit};
-    let w = ui.as_weak();
-    ui.on_win_drag(move || {
-        if let Some(ui) = w.upgrade() {
-            ui.window().with_winit_window(|win: &winit::window::Window| {
-                let _ = win.drag_window();
-            });
-        }
-    });
-    let w = ui.as_weak();
-    ui.on_win_resize(move || {
-        if let Some(ui) = w.upgrade() {
-            ui.window().with_winit_window(|win: &winit::window::Window| {
-                let _ = win.drag_resize_window(winit::window::ResizeDirection::SouthEast);
-            });
-        }
-    });
+    #[cfg(target_os = "macos")]
+    {
+        // Écart entre la souris et l'origine de la fenêtre au moment du clic.
+        let grab = Rc::new(std::cell::Cell::new(None::<(f64, f64)>));
+        let (w, g) = (ui.as_weak(), grab.clone());
+        ui.on_win_drag(move || {
+            let win = w.upgrade().filter(|ui| !ui.get_fullscreen()).and_then(|ui| ns_window(&ui));
+            g.set(win.map(|win| {
+                let (m, o) = (objc2_app_kit::NSEvent::mouseLocation(), win.frame().origin);
+                (m.x - o.x, m.y - o.y)
+            }));
+        });
+        let w = ui.as_weak();
+        ui.on_win_drag_move(move || {
+            if let (Some((dx, dy)), Some(win)) = (grab.get(), w.upgrade().filter(|ui| !ui.get_fullscreen()).and_then(|ui| ns_window(&ui))) {
+                let m = objc2_app_kit::NSEvent::mouseLocation();
+                win.setFrameOrigin(objc2_foundation::NSPoint::new(m.x - dx, m.y - dy));
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let w = ui.as_weak();
+        ui.on_win_drag(move || {
+            if let Some(ui) = w.upgrade() {
+                ui.window().with_winit_window(|win: &winit::window::Window| {
+                    let _ = win.drag_window();
+                });
+            }
+        });
+    }
+    // winit ne sait pas redimensionner depuis une poignée sur macOS : on change nous-mêmes la
+    // taille, coin supérieur gauche fixe (AppKit compte les ordonnées depuis le bas).
+    #[cfg(target_os = "macos")]
+    {
+        let grab = Rc::new(std::cell::Cell::new(None));
+        let (w, g) = (ui.as_weak(), grab.clone());
+        ui.on_win_resize(move || {
+            let win = w.upgrade().filter(|ui| !ui.get_fullscreen()).and_then(|ui| ns_window(&ui));
+            g.set(win.map(|win| (objc2_app_kit::NSEvent::mouseLocation(), win.frame())));
+        });
+        let w = ui.as_weak();
+        ui.on_win_resize_move(move || {
+            if let (Some((m0, f)), Some(win)) = (grab.get(), w.upgrade().filter(|ui| !ui.get_fullscreen()).and_then(|ui| ns_window(&ui))) {
+                let m = objc2_app_kit::NSEvent::mouseLocation();
+                let width = (f.size.width + m.x - m0.x).max(MIN_SIZE.0);
+                let height = (f.size.height - (m.y - m0.y)).max(MIN_SIZE.1);
+                let origin = objc2_foundation::NSPoint::new(f.origin.x, f.origin.y + f.size.height - height);
+                win.setFrame_display(objc2_foundation::NSRect::new(origin, objc2_foundation::NSSize::new(width, height)), false);
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let w = ui.as_weak();
+        ui.on_win_resize(move || {
+            if let Some(ui) = w.upgrade() {
+                ui.window().with_winit_window(|win: &winit::window::Window| {
+                    let _ = win.drag_resize_window(winit::window::ResizeDirection::SouthEast);
+                });
+            }
+        });
+    }
     let w = ui.as_weak();
     ui.on_win_minimize(move || {
         if let Some(ui) = w.upgrade() {
@@ -1186,6 +1350,7 @@ fn main() -> Result<()> {
     // secondes. Les préférences et la playlist sont déjà enregistrées à chaque changement.
     let _ = ui.hide();
     save_prefs(&ui);
+    save_positions();
     let _ = mpv.command("stop", &[]);
     rt.shutdown_background();
     // _exit : pas de destructeurs C++ (ggml/Metal, CTranslate2) sur des travaux interrompus.
@@ -1193,4 +1358,25 @@ fn main() -> Result<()> {
         fn _exit(code: i32) -> !;
     }
     unsafe { _exit(0) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{playback_error, resume_point};
+
+    #[test]
+    fn resume_only_when_useful() {
+        assert_eq!(resume_point(3600.0, 8000.0), Some(3600.0));
+        assert_eq!(resume_point(10.0, 8000.0), None); // à peine commencée
+        assert_eq!(resume_point(7970.0, 8000.0), None); // générique de fin
+        assert_eq!(resume_point(60.0, 100.0), None); // vidéo courte
+    }
+
+    #[test]
+    fn playback_errors_are_readable() {
+        assert_eq!(playback_error("ERROR: [youtube] abc: Private video. Sign in", -13), "Cette vidéo est privée.");
+        assert!(playback_error("ERROR: [youtube] abc: Video unavailable", -13).ends_with("Video unavailable"));
+        assert!(playback_error("ERROR: [youtube] abc: This video is unavailable", -13).starts_with("Cette vidéo n'est pas disponible"));
+        assert!(playback_error("", -13).contains("connexion"));
+    }
 }

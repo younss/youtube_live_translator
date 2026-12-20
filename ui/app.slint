@@ -28,6 +28,12 @@ export global Theme {
     in-out property <string> ui-font: "Helvetica Neue";
 }
 
+// Rend le clavier aux raccourcis (Espace, F, flèches…) après un clic ailleurs que dans un champ.
+global Keyboard {
+    in-out property <int> released;
+    public function release() { self.released += 1; }
+}
+
 // ---------------------------------------------------------------- briques
 
 component Bevel inherits Rectangle {
@@ -66,7 +72,7 @@ component MetalButton inherits Rectangle {
         font-weight: 700;
         font-family: Theme.mono;
     }
-    touch := TouchArea { clicked => { root.clicked(); } }
+    touch := TouchArea { clicked => { Keyboard.release(); root.clicked(); } }
 }
 
 component SmallButton inherits Rectangle {
@@ -81,7 +87,7 @@ component SmallButton inherits Rectangle {
     border-color: #000;
     background: touch.pressed ? #25272d : @linear-gradient(180deg, #4a4e58 0%, #2a2c33 100%);
     t := Text { text: label; font-size: 10px; letter-spacing: 1px; color: touch.has-hover ? Theme.accent : Theme.text; font-family: Theme.mono; }
-    touch := TouchArea { clicked => { root.clicked(); } }
+    touch := TouchArea { clicked => { Keyboard.release(); root.clicked(); } }
 }
 
 component OrangeButton inherits Rectangle {
@@ -95,7 +101,7 @@ component OrangeButton inherits Rectangle {
     background: @linear-gradient(180deg, #ffab5c 0%, Theme.accent 45%, Theme.accent-dim 100%);
     opacity: enabled ? (touch.has-hover ? 1.0 : 0.92) : 0.45;
     Text { text: label; color: #1a0f02; font-weight: 800; letter-spacing: 2px; font-size: 13px; font-family: Theme.mono; }
-    touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+    touch := TouchArea { enabled: root.enabled; clicked => { Keyboard.release(); root.clicked(); } }
 }
 
 component PanelTitle inherits Rectangle {
@@ -233,6 +239,7 @@ export component AppWindow inherits Window {
     in property <float> position;                      // 0..1
     in property <bool> playing;
     in property <bool> has-video;
+    in property <string> video-error;                  // lecture impossible : raison affichée à l'écran
     in property <string> marquee: "*** YOUTUBE LIVE TRANSLATOR *** AUCUNE VIDÉO ***";
     in property <string> sub-main;
     in property <string> sub-orig;
@@ -273,6 +280,7 @@ export component AppWindow inherits Window {
     in-out property <string> filter-text;
     in-out property <bool> settings-open;
     in-out property <bool> about-open;
+    property <bool> near-bottom;                       // souris en bas de l'écran (plein écran)
     in-out property <int> whisper-model: 4;
     in-out property <int> nmt-model: 0;
 
@@ -315,10 +323,12 @@ export component AppWindow inherits Window {
     callback open-settings;
     callback save-settings(string, int, int);
     callback win-drag;
+    callback win-drag-move;
     callback win-minimize;
     callback win-maximize;
     callback win-close;
     callback win-resize;
+    callback win-resize-move;
 
     MenuBar {
         Menu {
@@ -334,6 +344,10 @@ export component AppWindow inherits Window {
         }
     }
 
+    forward-focus: keys;
+    property <int> keyboard-released: Keyboard.released;
+    changed keyboard-released => { keys.focus(); }
+
     keys := FocusScope {
         key-pressed(e) => {
             if (e.text == " ") { root.toggle-play(); return accept; }
@@ -342,6 +356,7 @@ export component AppWindow inherits Window {
             if (e.text == Key.UpArrow) { root.volume = min(100, root.volume + 5); root.volume-changed(root.volume); return accept; }
             if (e.text == Key.DownArrow) { root.volume = max(0, root.volume - 5); root.volume-changed(root.volume); return accept; }
             if (e.text == Key.Escape && root.fullscreen) { root.toggle-fullscreen(); return accept; }
+            if (e.text == Key.Escape) { keys.focus(); return accept; } // quitte un champ de saisie
             if (e.text == "f") { root.toggle-fullscreen(); return accept; }
             if (e.text == "s") { root.subs-on = !root.subs-on; root.subtitle-style-changed(); return accept; }
             if (e.text == "d") { root.dual = !root.dual; root.subtitle-style-changed(); return accept; }
@@ -362,6 +377,7 @@ export component AppWindow inherits Window {
                 background: @linear-gradient(180deg, #2c3f7a 0%, #17214a 55%, #10183a 100%);
                 TouchArea {
                     pointer-event(e) => { if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { root.win-drag(); } }
+                    moved => { root.win-drag-move(); }
                     double-clicked => { root.win-maximize(); }
                 }
                 HorizontalLayout {
@@ -443,8 +459,13 @@ export component AppWindow inherits Window {
             // ---------------------------------------------------- corps
             HorizontalLayout {
                 vertical-stretch: 1;
-                VerticalLayout {
+                // Survol du bas de l'écran en plein écran : réaffiche les contrôles. Cette zone
+                // est le PARENT des contrôles : posée par-dessus, elle intercepterait leurs clics.
+                screen-hover := TouchArea {
                     horizontal-stretch: 1;
+                    // `changed` et non une liaison : la hauteur dépend elle-même des contrôles affichés.
+                    changed mouse-y => { root.near-bottom = self.mouse-y > self.height - 90px; }
+                    VerticalLayout {
                     // Écran : transparent, mpv dessine la vidéo en dessous.
                     stage := Rectangle {
                         vertical-stretch: 1;
@@ -461,6 +482,11 @@ export component AppWindow inherits Window {
                             }
                             Text { text: "Collez l'URL d'une vidéo YouTube en haut,\npuis générez des sous-titres dans la langue de votre choix."; color: Theme.muted; horizontal-alignment: center; font-size: 13px; }
                             Text { text: "Espace lecture/pause · ←/→ ±5 s · F plein écran · S sous-titres · D double ligne"; color: #5d6270; horizontal-alignment: center; font-size: 11px; }
+                        }
+                        if root.has-video && root.video-error != "": VerticalLayout {
+                            alignment: center; spacing: 8px; padding: 24px;
+                            Text { text: "LECTURE IMPOSSIBLE"; color: Theme.danger; font-family: Theme.mono; font-size: 18px; letter-spacing: 3px; horizontal-alignment: center; }
+                            Text { text: root.video-error; color: Theme.text; font-size: 14px; wrap: word-wrap; horizontal-alignment: center; }
                         }
                         TouchArea {
                             clicked => { if (root.has-video) { root.toggle-play(); } keys.focus(); }
@@ -513,7 +539,7 @@ export component AppWindow inherits Window {
                     }
 
                     // Contrôles façon VLC
-                    if !root.fullscreen || stage-hover.has-hover: Bevel {
+                    if !root.fullscreen || (screen-hover.has-hover && root.near-bottom): Bevel {
                         height: 78px;
                         VerticalLayout {
                             padding: 8px; padding-top: 6px; spacing: 7px;
@@ -598,6 +624,7 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
+                    }
                     }
                 }
 
@@ -769,7 +796,7 @@ export component AppWindow inherits Window {
                                         for name[i] in ["PLAYLIST", "TRANSCRIPTION", "RECHERCHE"]: Rectangle {
                                             background: root.tab == i ? #00000060 : transparent;
                                             Text { text: name; color: root.tab == i ? Theme.accent : #9ea6c8; font-size: 9px; letter-spacing: 2px; font-family: Theme.mono; }
-                                            TouchArea { clicked => { root.tab = i; } }
+                                            TouchArea { clicked => { Keyboard.release(); root.tab = i; } }
                                         }
                                     }
                                 }
@@ -794,7 +821,7 @@ export component AppWindow inherits Window {
                                                 }
                                                 pl-ta := TouchArea {
                                                     mouse-cursor: pointer;
-                                                    clicked => { root.playlist-activate(i); }
+                                                    clicked => { Keyboard.release(); root.playlist-activate(i); }
                                                 }
                                             }
                                         }
@@ -819,6 +846,7 @@ export component AppWindow inherits Window {
                                                 text <=> root.filter-text; color: Theme.lcd; font-family: Theme.mono; font-size: 13px;
                                                 vertical-alignment: center; single-line: true;
                                                 edited => { root.filter-changed(self.text); }
+                                                accepted => { keys.focus(); }
                                             }
                                             if root.filter-text == "": Text { x: 6px; text: "Filtrer la transcription…"; color: Theme.lcd-dim; font-family: Theme.mono; font-size: 13px; vertical-alignment: center; }
                                         }
@@ -840,7 +868,7 @@ export component AppWindow inherits Window {
                                                         if item.orig != item.text: Text { text: item.orig; color: #b9a46a; wrap: word-wrap; font-size: 11px; }
                                                     }
                                                 }
-                                                tr-ta := TouchArea { clicked => { root.transcript-click(i); } }
+                                                tr-ta := TouchArea { clicked => { Keyboard.release(); root.transcript-click(i); } }
                                             }
                                         }
                                     }
@@ -862,7 +890,7 @@ export component AppWindow inherits Window {
                                                 }
                                                 rs-ta := TouchArea {
                                                     mouse-cursor: pointer;
-                                                    clicked => { root.result-play(i); }
+                                                    clicked => { Keyboard.release(); root.result-play(i); }
                                                     pointer-event(e) => { if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) { root.result-add(i); } }
                                                 }
                                             }
@@ -888,17 +916,11 @@ export component AppWindow inherits Window {
                 Rectangle {
                     x: parent.width - 16px; y: parent.height - 16px; width: 14px; height: 14px;
                     for i in 3: Rectangle { x: 10px - i * 4px; y: 10px; width: 2px; height: 2px; background: Theme.edge-hi; }
-                    TouchArea { mouse-cursor: nwse-resize; pointer-event(e) => { if (e.kind == PointerEventKind.down) { root.win-resize(); } } }
+                    TouchArea { mouse-cursor: nwse-resize; pointer-event(e) => { if (e.kind == PointerEventKind.down) { root.win-resize(); } } moved => { root.win-resize-move(); } }
                 }
             }
         }
 
-        // Survol du bas de l'écran en plein écran : réaffiche les contrôles.
-        stage-hover := TouchArea {
-            visible: root.fullscreen;
-            y: parent.height - 90px; height: 90px;
-            clicked => { root.toggle-play(); }
-        }
     }
 
     // ---------------------------------------------------- réglages
