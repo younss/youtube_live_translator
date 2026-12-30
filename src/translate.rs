@@ -97,7 +97,7 @@ pub async fn translate_cues(
                 .iter()
                 .map(|g| {
                     let text = crate::subs::group_text(&cues[g.clone()]);
-                    Cue { start: cues[g.start].start, end: cues[g.end - 1].end, orig: text.clone(), text }
+                    Cue { start: cues[g.start].start, end: cues[g.end - 1].end, orig: text.clone(), text, voice: None }
                 })
                 .collect();
             let who = translate_free(&mut units, source, target, &http, progress).await?;

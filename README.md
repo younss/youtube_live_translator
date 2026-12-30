@@ -85,6 +85,7 @@ brew install cmake yt-dlp mpv
 2. It **installs** `YouTube Live Translator.app` into `/Applications`, or into `~/Applications` if `/Applications` isn't writable.
 3. It **downloads the models** once, about 1.9 GB total, into `~/Library/Caches/youtube-live-translator/models`:
    - Whisper large-v3-turbo, about 550 MB (transcription);
+   - a voice classifier, 16 MB (man or woman, for Arabic grammar);
    - NLLB-200 1.3B int8, about 1.3 GB (translation).
 
 Reinstalling the app never downloads the models again.
@@ -160,24 +161,33 @@ Changing languages regenerates the subtitles right away. **The transcript is reu
 
 | Option | When to use it |
 |---|---|
-| **YouTube, sinon Whisper** (default) | Uses YouTube's subtitles if they exist; otherwise transcribes locally. |
-| **Sous-titres YouTube** | Only YouTube's subtitles (fast, but not always available). |
+| **Auto (conseillé)** (default) | Uses YouTube's manual subtitles if they exist; otherwise transcribes locally. YouTube's automatic captions are only a fallback, if Whisper fails or during a live stream. |
+| **Sous-titres YouTube** | Only YouTube's subtitles, manual or automatic (fast, but not always available). The best choice on a computer where Whisper is slow. |
 | **Whisper (local)** | Always transcribes locally. Best for songs, and for videos without subtitles or with poor ones. |
 
 ### Choose the translator (TRADUCTEUR)
 
 | Option | Upside | Limitation |
 |---|---|---|
-| **Local NMT (hors ligne)** (default) | Offline, free, fast, private | Guesses gender on its own, line by line |
+| **Local (hors ligne)** (default) | Offline, free, private; the model is chosen in the settings (see below) | Quality depends on the model |
 | **Google (gratuit)** | Good quality, no key | Can block your IP after a lot of use; the app then switches to MyMemory automatically |
 | **Claude (clé API)** | Best quality; handles context, gender and proper names | Requires an Anthropic API key (paid) |
 | **YouTube auto** | YouTube's automatic translation | Only when YouTube offers it for the video |
+
+### Choose the local model (RÉGLAGES → Traduction locale)
+
+| Model | Upside | Limitation |
+|---|---|---|
+| **NLLB 600M / 1.3B / 3.3B** | Fast, built in | Guesses gender on its own, line by line |
+| **Gemma 4 12B** | Best offline quality for dialogue: reads the neighbouring lines, knows who speaks to whom, keeps names | Needs [Ollama](https://ollama.com) running with `gemma4:12b` (7.6 GB), plenty of memory, and about twice the time of NLLB |
+| **Hy-MT3 7B** | Lighter than Gemma 4, made for translation | Needs Ollama running with a model named `hy-mt3:7b` (4.8 GB, imported from the GGUF with `ollama create`) |
 
 ### Grammatical gender (automatic)
 
 Some languages (Arabic, French, Spanish…) mark gender, while others, like Turkish, don't. The app handles it **automatically**, and there's nothing to set:
 - **With Claude:** the gender of the speaker and of the person being addressed is inferred from the context: the video title (for example, the singer's name), the lyrics as a whole, and the pronouns. For example, Arabic "you" becomes أنتَ or أنتِ as appropriate.
-- **With local NMT:** the model translates line by line and chooses on its own. It isn't always right, and it can't be steered.
+- **With Gemma 4 or Hy-MT3:** the model gets the voice of each line (man or woman), the lines around it and the first names. While Whisper is transcribing, NLLB shows a first version; the chosen model then replaces it, starting from what you are watching. If Ollama is closed, NLLB does the work and the summary says so.
+- **With local NMT:** for Arabic subtitles on a Turkish or English video transcribed by Whisper, the app listens to the voice to tell who is speaking and to whom (see [How it works](#how-it-works)). When the voice is ambiguous, and for other languages, the model chooses on its own and isn't always right.
 
 ### Generate, regenerate, export
 
@@ -347,7 +357,13 @@ YouTube URL
 **Turkish:**
 - When the source is Turkish, **OPUS-MT tc-big** (Helsinki-NLP, ~230 MB) translates Turkish → English, then NLLB translates English → the target language (skipped if the target is English).
 - OPUS understands Turkish suffixes and relative clauses far better than NLLB. For example, *unutamadığını* becomes "she can't forget", where NLLB gave "she remembers".
+- Turkish first names (more than 200, see `src/names.rs`) are protected: they are swapped for names both models always render the same way, then put back, so *Yağmur* no longer becomes "rain". Names that are also common words are protected only when the text shows they are names (capital mid-sentence, suffix after an apostrophe, someone being called).
 - `install.sh` converts it once (`scripts/convert_opus.sh`, temporary Python environment, ~2 min). Without it, NLLB is used, and the Windows / Linux packages include it already.
+
+**Who is speaking (Arabic subtitles, local translation, Turkish or English videos):**
+- For lines transcribed by Whisper, a small network (ECAPA-TDNN, 16 MB, `src/voice.rs`) tells a man's voice from a woman's, even when an actor shouts or an actress speaks low. The nearest line in the other voice, or the name being called, tells who is addressed. NLLB then gets the line as reported speech ("Zainab told Ahmad: …"), which makes it agree in gender, and that opening is removed.
+- Lines spoken by two different voices are never translated together, and a full stop that Whisper left out between two Turkish sentences is put back.
+- The hint is only given when both people are known. With three or more people in a scene, the app can pick the wrong one. YouTube subtitles carry no voice information.
 
 **Multi-sentence lines:** each line is split into sentences before translation, then joined back. Otherwise these models often translate only one of the sentences.
 
@@ -359,6 +375,8 @@ YouTube URL
 **Playhead first:**
 - The app tells the server where you are in the video, and Whisper transcribes that spot first (the next 3 minutes), then fills in the rest.
 - On a 2-hour episode, if you jump to 1:15:00, subtitles appear there in about 45 s, without waiting for the rest.
+- The local translation follows the same order: it starts at the playhead, then goes back to the beginning.
+- Sentences translated during the transcription are kept. The final pass only translates what's missing.
 - A single transcription runs per video. If you change language along the way, the new job joins it and translates what's already transcribed, without re-running Whisper.
 
 **Memory:**
@@ -387,6 +405,7 @@ src/
   whisper.rs     built-in Whisper transcription, in chunks, with gap repair
   nmt.rs         built-in NLLB translation (CTranslate2)
   translate.rs   Google / MyMemory / Claude translators
+  llm.rs         Gemma 4 / Hy-MT3 through Ollama
   subs.rs        subtitle parsing (VTT, json3), merging, SRT export
 ui/app.slint     interface (Slint)
 scripts/         bundle.sh, install.sh, dmg.sh, make_icon.swift
@@ -412,7 +431,9 @@ assets/icon.png  icon (generated by scripts/make_icon.swift)
 | CTranslate2 | MIT |
 | **NLLB-200** (translation models) | **CC-BY-NC 4.0, non-commercial use only** |
 | OPUS-MT tc-big tr-en (Helsinki-NLP) | CC-BY 4.0 |
+| Voice gender classifier (JaesungHuh, ONNX export by anhnq1130) | MIT |
 | symphonia | MPL-2.0 |
+| tract | MIT / Apache-2.0 |
 | **Slint** | Royalty-free Desktop License 2.0 (attribution: "About" window and badge below) |
 | mpv / libmpv | LGPL-2.1+ (dynamically linked, installed separately) |
 | yt-dlp | Unlicense |

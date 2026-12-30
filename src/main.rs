@@ -9,9 +9,12 @@
 
 mod audio;
 mod core;
+mod names;
+mod llm;
 mod nmt;
 mod subs;
 mod translate;
+mod voice;
 mod whisper;
 mod youtube;
 
@@ -80,7 +83,7 @@ const TRANSLATORS: [&str; 4] = ["local", "google", "claude", "youtube"];
 const HEIGHTS: [u32; 4] = [360, 480, 720, 1080];
 const SPEEDS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 /// Ordre du menu « Traduction locale » dans les réglages.
-const NMT_CHOICES: [&str; 3] = ["1.3b", "600m", "3.3b"];
+const NMT_CHOICES: [&str; 5] = ["1.3b", "600m", "3.3b", "gemma4:12b", "hy-mt3:7b"];
 
 fn fmt_time(t: f64) -> String {
     let t = if t.is_finite() && t > 0.0 { t as u64 } else { 0 };
@@ -898,7 +901,13 @@ fn main() -> Result<()> {
     ui.set_src_lang(prefs.src.clamp(0, LANGS.len() as i32));
     ui.set_dst_lang(prefs.dst.clamp(0, LANGS.len() as i32 - 1));
     ui.set_mode(prefs.mode.clamp(0, 2));
-    ui.set_translator(prefs.translator.clamp(0, 3));
+    // Gemma a d'abord été un choix du menu TRADUCTEUR (n° 4) : il est maintenant dans les réglages.
+    let gemma = prefs.translator == 4;
+    if gemma {
+        let s = core.status();
+        let _ = core.save_settings(None, s.whisper_model, llm::GEMMA.into());
+    }
+    ui.set_translator(if gemma { 0 } else { prefs.translator.clamp(0, 3) });
     ui.set_quality(prefs.quality.clamp(0, 3));
     ui.set_speed(prefs.speed.clamp(0, 5));
     ui.set_volume(prefs.volume.clamp(0.0, 100.0));
@@ -1240,9 +1249,16 @@ fn main() -> Result<()> {
         let ui = c.ui();
         let key = (!key.trim().is_empty()).then(|| key.to_string());
         let whisper = core::WHISPER_MODELS[whisper_idx.clamp(0, 4) as usize].to_string();
-        let nmt = NMT_CHOICES[nmt_idx.clamp(0, 2) as usize].to_string();
+        let nmt = NMT_CHOICES[nmt_idx.clamp(0, 4) as usize].to_string();
+        let changed = c.core.status().nmt_model != nmt;
         match c.core.save_settings(key, whisper, nmt) {
-            Ok(()) => toast(&ui, "Réglages enregistrés"),
+            Ok(()) => {
+                toast(&ui, "Réglages enregistrés");
+                // Le nouveau modèle s'applique tout de suite à la vidéo ouverte.
+                if changed && with_app(|a| a.video.is_some()) && TRANSLATORS[ui.get_translator().clamp(0, 3) as usize] == "local" {
+                    c.generate(false);
+                }
+            }
             Err(e) => ui.set_status_text(format!("Réglages non enregistrés : {e:#}").into()),
         }
         refresh_status(&ui, &c.core);

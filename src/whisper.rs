@@ -11,6 +11,7 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextPar
 
 use crate::subs::Cue;
 use crate::translate::Progress;
+use crate::voice::{self, Ear};
 
 pub fn model_path(models_dir: &Path, size: &str) -> PathBuf {
     models_dir.join(format!("ggml-{size}.bin"))
@@ -143,7 +144,7 @@ fn to_cue(t0: i64, t1: i64, text: &str) -> Option<Cue> {
     if text.is_empty() || is_hallucination(&text) {
         return None;
     }
-    Some(Cue { start: t0 as f64 / 100.0, end: t1 as f64 / 100.0, orig: text.clone(), text })
+    Some(Cue { start: t0 as f64 / 100.0, end: t1 as f64 / 100.0, orig: text.clone(), text, voice: None })
 }
 
 /// Tampon audio alimenté au fil de l'eau (flux HLS de YouTube décodé en Rust) et consommé par
@@ -285,7 +286,9 @@ pub fn transcribe_stream(
 ) -> Result<(Vec<Cue>, Option<String>)> {
     progress(0.0, "Chargement de Whisper…".into());
     let ctx = load(model)?;
-    let result = transcribe_with(&ctx, stream, lang, duration, progress, live, playhead);
+    // Facultatif : sans lui, la traduction choisit seule les accords.
+    let ear = model.parent().and_then(|dir| Ear::open(&voice::model_path(dir)).ok());
+    let result = transcribe_with(&ctx, ear.as_ref(), stream, lang, duration, progress, live, playhead);
     // Whisper ne sert qu'une fois par vidéo (la transcription est ensuite en cache) : on libère
     // le modèle tout de suite, même après une erreur ou une annulation, sauf si une autre
     // transcription s'en sert.
@@ -301,6 +304,7 @@ pub fn transcribe_stream(
 
 fn transcribe_with(
     ctx: &WhisperContext,
+    ear: Option<&Ear>,
     stream: &PcmStream,
     lang: &str,
     duration: Option<f64>,
@@ -376,11 +380,15 @@ fn transcribe_with(
         let slice_end = pcm.len() as f64 / RATE as f64;
         // Hors fin de flux (ou bord d'une zone déjà faite), on garde la fin pour la fenêtre
         // suivante : un segment qui touche la limite est peut-être coupé au milieu d'un mot.
-        let keep: Vec<Cue> = segs
-            .into_iter()
-            .filter(|c| at_end || touches_done || c.end < slice_end - 1.0)
-            .map(|c| Cue { start: c.start + base, end: c.end + base, ..c })
-            .collect();
+        let mut keep: Vec<Cue> = segs.into_iter().filter(|c| at_end || touches_done || c.end < slice_end - 1.0).collect();
+        let at = |t: f64| ((t * RATE as f64) as usize).min(pcm.len());
+        let clips: Vec<&[f32]> = keep.iter().map(|c| &pcm[at(c.start)..at(c.end).max(at(c.start))]).collect();
+        let voices = ear.map(|e| e.sexes(&clips)).unwrap_or_default();
+        for (i, c) in keep.iter_mut().enumerate() {
+            c.voice = voices.get(i).copied().flatten();
+            c.start += base;
+            c.end += base;
+        }
 
         let next = if touches_done || at_end {
             misses = 0;
@@ -418,13 +426,17 @@ fn is_hallucination(text: &str) -> bool {
     const PATTERNS: &[&str] = &[
         "ترجمة", "الترجمة", "اشترك", "sous-titr", "sous titr", "subtitles by", "subtitled by",
         "altyazı", "untertitel", "subtítulos", "amara.org", "thanks for watching", "merci d'avoir regardé",
-        "abone ol",
+        // « Merci d'avoir regardé » ; sans son « İ », que `to_lowercase` décompose.
+        "abone ol", "zlediğiniz için teşekkür",
         // Crédits inventés fréquents en japonais, coréen, chinois, hindi, russe, portugais.
         "ご視聴ありがとう", "チャンネル登録", "시청해 주셔서", "구독과 좋아요", "字幕", "请不吝点赞", "订阅",
         "सब्सक्राइब", "субтитры", "legendas pela",
     ];
+    // Étiquettes de bruit, quand elles sont seules sur la ligne.
+    const SOUNDS: &[&str] = &["müzik", "music", "musique", "موسيقى"];
     let t = text.to_lowercase();
-    t.chars().filter(|c| c.is_alphabetic()).count() < 2 || PATTERNS.iter().any(|p| t.contains(p))
+    let mut words = t.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty());
+    words.all(|w| SOUNDS.contains(&w)) || t.chars().filter(|c| c.is_alphabetic()).count() < 2 || PATTERNS.iter().any(|p| t.contains(p))
 }
 
 #[cfg(test)]
@@ -433,6 +445,11 @@ mod tests {
     fn filters_credit_hallucinations() {
         assert!(super::is_hallucination("Sous-titres réalisés par la communauté d'Amara.org"));
         assert!(super::is_hallucination("♪"));
+        assert!(super::is_hallucination("İzlediğiniz için teşekkürler."));
+        assert!(super::is_hallucination("İzlediğiniz için teşekkür ederim."));
+        assert!(super::is_hallucination("Müzik.") && super::is_hallucination("[Müzik] Müzik"));
+        assert!(!super::is_hallucination("Müzik çok güzel."));
+        assert!(!super::is_hallucination("Her şeyi izledim, teşekkür ederim."));
         assert!(!super::is_hallucination("Bonjour à tous"));
     }
 }

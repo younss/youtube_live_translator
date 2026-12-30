@@ -6,6 +6,8 @@ license = "MIT"
 description = "YouTube Live Translator — lecteur Rust (Slint + mpv) façon VLC × Winamp avec sous-titres traduits"
 
 [dependencies]
+# Réseau homme/femme (src/voice.rs), en Rust pur
+tract-onnx = "0.21"
 slint = { version = "1.18", features = ["unstable-winit-030"] }
 libmpv2 = { version = "6", features = ["render"] }
 libmpv2-sys = "4" # mpv_request_log_messages, absent de libmpv2

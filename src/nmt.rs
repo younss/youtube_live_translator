@@ -9,6 +9,7 @@
 //! Chaque ligne est découpée en phrases avant traduction : ces modèles ne traduisent souvent
 //! que la première (ou la dernière) phrase d'une ligne qui en contient plusieurs.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,7 +19,9 @@ use ct2rs::{ComputeType, Config, TranslationOptions, Translator};
 use sentencepiece::SentencePieceProcessor;
 use tokio::io::AsyncWriteExt;
 
+use crate::names::{self, Swap};
 use crate::translate::Progress;
+use crate::voice::Sex;
 
 /// Modèles NLLB proposés : (identifiant, dossier local, dépôt Hugging Face).
 pub const MODELS: [(&str, &str, &str); 3] = [
@@ -227,7 +230,7 @@ fn is_lang_token(t: &str) -> bool {
 }
 
 /// Les modèles sont chargés une fois et restent en mémoire entre deux vidéos.
-type Nllb = (PathBuf, Translator<NllbTokenizer>, Arc<Mutex<&'static str>>);
+type Nllb = (PathBuf, Translator<NllbTokenizer>, Arc<Mutex<&'static str>>, SentencePieceProcessor);
 static NLLB: Mutex<Option<Nllb>> = Mutex::new(None);
 static OPUS: Mutex<Option<(PathBuf, Translator<MarianTokenizer>)>> = Mutex::new(None);
 static LAST_USE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -253,13 +256,29 @@ fn start_idle_reaper() {
     });
 }
 
+/// Libère tout de suite les modèles s'ils ne servent pas : le modèle d'Ollama a besoin de la place.
+pub fn release() {
+    if let (Ok(mut nllb), Ok(mut opus)) = (NLLB.try_lock(), OPUS.try_lock()) {
+        if nllb.take().is_some() | opus.take().is_some() {
+            drop((nllb, opus));
+            crate::release_memory();
+        }
+    }
+}
+
+/// Threads de calcul : tous les cœurs jusqu'à 8, puis 4 sur 5 pour laisser de la place à la
+/// vidéo et à l'interface. Plafond à 12 : au-delà, aucun gain mesuré (M5 Pro, 15 cœurs).
+fn threads(cores: usize) -> usize {
+    (cores * 4 / 5).clamp(cores.min(8), 12)
+}
+
 fn config() -> Config {
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
+    let threads = threads(std::thread::available_parallelism().map_or(4, |n| n.get()));
     Config { num_threads_per_replica: threads, compute_type: ComputeType::INT8, ..Config::default() }
 }
 
 /// Recherche en faisceau plus large = meilleures traductions pour un coût modeste sur des
-/// lignes courtes. Pas de pénalité de répétition : dans une chanson, elle est voulue.
+/// lignes courtes (mesuré : un faisceau de 2 va ~20 % plus vite mais fait des contresens). Pas de pénalité de répétition : dans une chanson, elle est voulue.
 fn options() -> TranslationOptions<String, String> {
     TranslationOptions { beam_size: 4, max_decoding_length: 200, ..Default::default() }
 }
@@ -277,42 +296,62 @@ fn check(cancel: &AtomicBool) -> Result<()> {
 
 fn nllb_translate(
     dir: &Path,
-    sentences: &[String],
+    sentences: &[Told],
     source: &str,
     target: &str,
     progress: &Progress,
     cancel: &AtomicBool,
-    on_batch: &mut dyn FnMut(&[String]),
 ) -> Result<Vec<String>> {
     let src = nllb_code(source).ok_or_else(|| anyhow!("langue source inconnue : choisissez-la dans « DE »"))?;
     let tgt = nllb_code(target).ok_or_else(|| anyhow!("langue cible non supportée : {target}"))?;
     let mut guard = NLLB.lock().map_err(|_| anyhow!("moteur de traduction indisponible"))?;
     check(cancel)?; // annulé pendant l'attente du verrou
-    if guard.as_ref().is_none_or(|(d, _, _)| d != dir) {
+    if guard.as_ref().is_none_or(|(d, ..)| d != dir) {
         *guard = None; // libère l'ancien modèle avant d'en charger un autre
         progress(0.0, "Chargement du modèle de traduction…".into());
         let sp = SentencePieceProcessor::open(dir.join("sentencepiece.bpe.model"))?;
+        let pieces = SentencePieceProcessor::open(dir.join("sentencepiece.bpe.model"))?;
         let source = Arc::new(Mutex::new(src));
         let tokenizer = NllbTokenizer { sp, source: source.clone() };
-        *guard = Some((dir.to_path_buf(), Translator::with_tokenizer(dir, tokenizer, &config())?, source));
+        *guard = Some((dir.to_path_buf(), Translator::with_tokenizer(dir, tokenizer, &config())?, source, pieces));
     }
-    let (_, engine, source) = guard.as_ref().unwrap();
+    let (_, engine, source, pieces) = guard.as_ref().unwrap();
     *source.lock().unwrap_or_else(|e| e.into_inner()) = src;
     let mut out = Vec::with_capacity(sentences.len());
     for chunk in sentences.chunks(BATCH) {
         check(cancel)?;
-        let prefixes = vec![vec![tgt.to_string()]; chunk.len()];
-        let res = engine.translate_batch_with_target_prefix(chunk, &prefixes, &options(), None)?;
+        let mut texts = Vec::with_capacity(chunk.len());
+        let mut prefixes = Vec::with_capacity(chunk.len());
+        for told in chunk {
+            let (text, start) = told.frame();
+            let mut prefix = vec![tgt.to_string()];
+            if !start.is_empty() {
+                prefix.extend(pieces.encode(&start)?.into_iter().map(|p| p.piece));
+            }
+            texts.push(text);
+            prefixes.push(prefix);
+        }
+        // Le début imposé n'est pas répété dans le résultat.
+        let res = engine.translate_batch_with_target_prefix(&texts, &prefixes, &options(), None)?;
         if res.len() != chunk.len() {
             bail!("le moteur a renvoyé {} lignes au lieu de {}", res.len(), chunk.len());
         }
-        out.extend(res.into_iter().map(|(text, _)| fix_punctuation(text.trim(), target)));
-        on_batch(&out);
+        let mut done: Vec<String> = res.into_iter().map(|(text, _)| text.trim().to_string()).collect();
+        // Sur une phrase très courte, le propos rapporté revient parfois vide : on la refait nue.
+        let empty: Vec<usize> = (0..chunk.len()).filter(|&i| done[i].is_empty() && chunk[i].who.is_some()).collect();
+        if !empty.is_empty() {
+            let texts: Vec<&str> = empty.iter().map(|&i| chunk[i].text.as_str()).collect();
+            let prefixes = vec![vec![tgt.to_string()]; texts.len()];
+            for (&i, (text, _)) in empty.iter().zip(engine.translate_batch_with_target_prefix(&texts, &prefixes, &options(), None)?) {
+                done[i] = text.trim().to_string();
+            }
+        }
+        out.extend(done.iter().map(|t| fix_punctuation(t, target)));
     }
     Ok(out)
 }
 
-fn opus_translate(dir: &Path, sentences: &[String], progress: &Progress, cancel: &AtomicBool, on_batch: &mut dyn FnMut(&[String])) -> Result<Vec<String>> {
+fn opus_translate(dir: &Path, sentences: &[String], progress: &Progress, cancel: &AtomicBool) -> Result<Vec<String>> {
     let mut guard = OPUS.lock().map_err(|_| anyhow!("moteur OPUS indisponible"))?;
     check(cancel)?;
     if guard.as_ref().is_none_or(|(d, _)| d != dir) {
@@ -332,87 +371,310 @@ fn opus_translate(dir: &Path, sentences: &[String], progress: &Progress, cancel:
             bail!("le moteur OPUS a renvoyé {} lignes au lieu de {}", res.len(), chunk.len());
         }
         out.extend(res.into_iter().map(|(text, _)| text.trim().to_string()));
-        on_batch(&out);
+    }
+    Ok(out)
+}
+
+/// Texte à traduire, avec le genre de qui parle et de qui écoute quand on le connaît.
+#[derive(Clone, Debug, Default)]
+pub struct Line {
+    pub text: String,
+    pub speaker: Option<Sex>,
+    pub listener: Option<Sex>,
+}
+
+/// Phrase prête pour le moteur. Deux phrases identiques dites par des voix différentes peuvent
+/// s'accorder autrement : elles sont donc distinctes.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Unit {
+    text: String,
+    /// Prénoms turcs protégés dans `masked`.
+    masked: String,
+    swaps: Vec<Swap>,
+    who: Option<(Sex, Sex)>,
+}
+
+/// Phrase donnée à NLLB. En arabe, « je » et « tu » s'accordent en genre, ce que ni le turc ni
+/// l'anglais ne disent : on présente la phrase comme un propos rapporté (« Zainab told Ahmad: … »)
+/// et on impose ce même début à la traduction, que le moteur retire ensuite.
+struct Told {
+    text: String,
+    /// (qui parle, à qui)
+    who: Option<(Sex, Sex)>,
+}
+
+impl Told {
+    fn plain(text: String) -> Self {
+        Self { text, who: None }
+    }
+
+    /// Texte source encadré et début imposé de la traduction.
+    fn frame(&self) -> (String, String) {
+        let Some((speaker, listener)) = self.who.filter(|_| !self.text.is_empty()) else { return (self.text.clone(), String::new()) };
+        let (from, said) = match speaker {
+            Sex::Female => ("Zainab", "قالت زينب"),
+            Sex::Male => ("Mustafa", "قال مصطفى"),
+        };
+        let (to, whom) = match listener {
+            Sex::Female => ("Fatima", "لفاطمة"),
+            Sex::Male => ("Ahmad", "لأحمد"),
+        };
+        (format!("{from} told {to}: {}", self.text), format!("{said} {whom}:"))
+    }
+}
+
+/// Phrases déjà traduites pendant un job. Ces modèles traduisent chaque phrase isolément : la
+/// même phrase n'a jamais besoin d'être traduite deux fois (affichage en direct puis passe
+/// finale, refrains…). Valable pour un seul couple de langues.
+#[derive(Default)]
+pub struct Memo {
+    done: Mutex<HashMap<Unit, String>>,
+    /// Mots courants qui, dans cette vidéo, sont des prénoms.
+    names: Mutex<HashSet<usize>>,
+}
+
+impl Memo {
+    pub fn learn_names(&self, lines: &[Line]) {
+        let mut known = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        lines.iter().for_each(|l| names::learn(&l.text, &mut known));
+    }
+
+    /// Prénoms turcs cités dans ces lignes, sans doublon : (prénom, écriture arabe, genre).
+    pub fn names_in(&self, lines: &[Line]) -> Vec<(&'static str, &'static str, Sex)> {
+        let known = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<(&str, &str, Sex)> = Vec::new();
+        for name in lines.iter().flat_map(|l| names::found(&l.text, &known)) {
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        out
+    }
+
+    fn done(&self) -> std::sync::MutexGuard<'_, HashMap<Unit, String>> {
+        self.done.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn units(&self, line: &Line, source: &str, target: &str) -> Vec<Unit> {
+        let known = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        split_sentences(&line.text)
+            .into_iter()
+            .map(|text| {
+                let turkish = source == "tr";
+                let (masked, swaps) = if turkish { names::mask(&text, &known) } else { (text.clone(), Vec::new()) };
+                let called = if turkish { names::called(&text) } else { None };
+                // Seul l'arabe utilise l'indice : ailleurs, il ferait traduire deux fois pour rien.
+                // Il faut connaître les deux personnes : avec le seul locuteur, NLLB donne son
+                // genre aussi à « tu » (une femme qui parle à un homme lui dirait « tu » au féminin).
+                let who = line.speaker.zip(called.or(line.listener)).filter(|_| target == "ar");
+                Unit { text, masked, swaps, who }
+            })
+            .collect()
+    }
+}
+
+/// Traduction de la ligne si toutes ses phrases sont déjà connues.
+pub fn recall(line: &Line, source: &str, target: &str, memo: &Memo) -> Option<String> {
+    let joiner = if matches!(target, "zh" | "ja" | "th") { "" } else { " " };
+    let units = memo.units(line, source, target);
+    let done = memo.done();
+    let parts: Option<Vec<&str>> =
+        units.iter().map(|u| if u.text.is_empty() { Some("") } else { done.get(u).map(String::as_str) }).collect();
+    Some(parts?.join(joiner).trim().to_string())
+}
+
+/// Phrases des lignes qui restent à traduire, sans doublon, dans l'ordre.
+fn missing_units(lines: &[Line], source: &str, target: &str, memo: &Memo) -> Vec<Unit> {
+    let mut seen = HashSet::new();
+    let all: Vec<Unit> = lines.iter().flat_map(|l| memo.units(l, source, target)).collect();
+    let done = memo.done();
+    all.into_iter().filter(|u| !u.text.is_empty() && !done.contains_key(u) && seen.insert(u.clone())).collect()
+}
+
+/// NLLB met volontiers les noms entre parenthèses, les propos entre guillemets et une espace
+/// avant la virgule arabe.
+fn tidy_arabic(text: &str, source: &str) -> String {
+    let text = if source.contains(['(', ')']) { text.to_string() } else { text.replace(['(', ')'], "") };
+    let text = if source.contains(['"', '“', '«']) { text } else { text.replace('"', "") };
+    text.replace(" ،", "،").replace(" ؟", "؟").trim().to_string()
+}
+
+/// Phrases d'un texte anglais, sans couper après « Mr. ».
+fn split_english(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in split_sentences(text) {
+        match out.last_mut().filter(|l| ["Mr.", "Mrs.", "Ms.", "Dr."].iter().any(|t| l.split_whitespace().last() == Some(t))) {
+            Some(last) => *last = format!("{last} {s}"),
+            None => out.push(s),
+        }
+    }
+    out
+}
+
+/// Anglais → arabe, phrase par phrase : une ligne turque sans ponctuation donne souvent plusieurs
+/// phrases anglaises, et NLLB n'en traduirait qu'une.
+fn english_to_arabic(nllb: &Path, input: &[Told], progress: &Progress, cancel: &AtomicBool) -> Result<Vec<String>> {
+    let parts: Vec<Vec<Told>> =
+        input.iter().map(|t| split_english(&t.text).into_iter().map(|text| Told { text, who: t.who }).collect()).collect();
+    let counts: Vec<usize> = parts.iter().map(Vec::len).collect();
+    let flat: Vec<Told> = parts.into_iter().flatten().collect();
+    let mut done = nllb_translate(nllb, &flat, "en", "ar", progress, cancel)?.into_iter();
+    Ok(counts.into_iter().map(|n| done.by_ref().take(n).collect::<Vec<_>>().join(" ")).collect())
+}
+
+/// Turc : OPUS tr → en, puis NLLB en → cible, en gardant les prénoms.
+fn translate_turkish(
+    opus: &Path,
+    nllb: &Path,
+    units: &[Unit],
+    target: &str,
+    progress: &Progress,
+    cancel: &AtomicBool,
+) -> Result<Vec<String>> {
+    let masked: Vec<String> = units.iter().map(|u| u.masked.clone()).collect();
+    let masked_en = opus_translate(opus, &masked, progress, cancel)?;
+    // Anglais avec les vrais prénoms ; si un remplaçant s'est perdu, on traduit la phrase telle quelle.
+    let mut english: Vec<Option<String>> = units.iter().zip(&masked_en).map(|(u, en)| names::unmask(en, &u.swaps, false)).collect();
+    let lost: Vec<usize> = (0..units.len()).filter(|&i| english[i].is_none()).collect();
+    if !lost.is_empty() {
+        let raw: Vec<String> = lost.iter().map(|&i| units[i].text.clone()).collect();
+        for (&i, en) in lost.iter().zip(opus_translate(opus, &raw, progress, cancel)?) {
+            english[i] = Some(en);
+        }
+    }
+    let english: Vec<String> = english.into_iter().map(Option::unwrap_or_default).collect();
+    if target == "en" {
+        return Ok(english);
+    }
+    let told = |i: usize, text: &str| Told { text: text.to_string(), who: units[i].who };
+    if target != "ar" {
+        let input: Vec<Told> = english.into_iter().map(Told::plain).collect();
+        return nllb_translate(nllb, &input, "en", target, progress, cancel);
+    }
+    // Arabe : les remplaçants restent jusqu'au bout, NLLB écorche les prénoms turcs.
+    let kept = |i: usize| !units[i].swaps.is_empty() && !lost.contains(&i);
+    let input: Vec<Told> = (0..units.len()).map(|i| told(i, if kept(i) { &masked_en[i] } else { &english[i] })).collect();
+    let mut out = english_to_arabic(nllb, &input, progress, cancel)?;
+    let mut again = Vec::new();
+    for i in (0..units.len()).filter(|&i| kept(i)) {
+        match names::unmask(&out[i], &units[i].swaps, true) {
+            Some(t) => out[i] = t,
+            None => again.push(i),
+        }
+    }
+    if !again.is_empty() {
+        let input: Vec<Told> = again.iter().map(|&i| told(i, &english[i])).collect();
+        for (&i, t) in again.iter().zip(english_to_arabic(nllb, &input, progress, cancel)?) {
+            out[i] = t;
+        }
     }
     Ok(out)
 }
 
 /// Traduit les lignes (bloquant : à appeler depuis `spawn_blocking`) avec le NLLB `nllb`
-/// (et OPUS quand la source est le turc). `on_chunk` reçoit les lignes déjà traduites après
-/// chaque lot, pour afficher les sous-titres sans attendre la fin.
+/// (et OPUS quand la source est le turc). Seules les phrases absentes de `memo` sont calculées,
+/// et elles y sont ajoutées. `progress` n'annonce que le chargement des modèles.
 pub fn translate_blocking(
     models_dir: &Path,
     nllb: &str,
-    lines: &[String],
+    lines: &[Line],
     source: &str,
     target: &str,
+    memo: &Memo,
     progress: &Progress,
     cancel: &AtomicBool,
-    on_chunk: &dyn Fn(&[String]),
 ) -> Result<Vec<String>> {
-    start_idle_reaper();
-    // Aussi au début : après une annulation ou une erreur, le modèle doit quand même être libéré.
-    *LAST_USE.lock().unwrap() = Some(std::time::Instant::now());
-    // Phrases à plat + nombre de phrases par ligne, pour recoller ensuite.
-    let split: Vec<Vec<String>> = lines.iter().map(|l| split_sentences(l)).collect();
-    let flat: Vec<String> = split.iter().flatten().cloned().collect();
-    let joiner = if matches!(target, "zh" | "ja" | "th") { "" } else { " " };
-    let rejoin = |done: &[String]| -> Vec<String> {
-        let mut out = Vec::new();
-        let mut i = 0;
-        for parts in &split {
-            if i + parts.len() > done.len() {
-                break;
+    check(cancel)?;
+    let missing = missing_units(lines, source, target, memo);
+    if !missing.is_empty() {
+        start_idle_reaper();
+        // Aussi au début : après une annulation ou une erreur, le modèle doit quand même être libéré.
+        *LAST_USE.lock().unwrap() = Some(std::time::Instant::now());
+        let nllb_dir = model_dir(models_dir, nllb);
+        let mut translated = match (source == "tr").then(|| opus_dir(models_dir)).flatten() {
+            Some(opus) => translate_turkish(&opus, &nllb_dir, &missing, target, progress, cancel)?,
+            None => {
+                // L'indice de genre est rédigé en anglais : il ne sert que si la source l'est.
+                let told = |u: &Unit| Told { text: u.text.clone(), who: u.who.filter(|_| source == "en") };
+                let input: Vec<Told> = missing.iter().map(told).collect();
+                nllb_translate(&nllb_dir, &input, source, target, progress, cancel)?
             }
-            out.push(done[i..i + parts.len()].join(joiner).trim().to_string());
-            i += parts.len();
+        };
+        if target == "ar" {
+            translated.iter_mut().zip(&missing).for_each(|(t, u)| *t = tidy_arabic(t, &u.text));
         }
-        out
-    };
-    let total = flat.len().max(1);
-    let nllb_dir = model_dir(models_dir, nllb);
-    let opus = (source == "tr").then(|| opus_dir(models_dir)).flatten();
-
-    let translated = match opus {
-        // Turc : OPUS tr → en, puis NLLB en → cible.
-        Some(dir) => {
-            let mut step1 = |done: &[String]| {
-                progress(0.5 * done.len() as f32 / total as f32, format!("Traduction turc → anglais (OPUS) {}/{}", done.len(), total));
-                if target == "en" {
-                    on_chunk(&rejoin(done));
-                }
-            };
-            let english = opus_translate(&dir, &flat, progress, cancel, &mut step1)?;
-            if target == "en" {
-                english
-            } else {
-                let mut step2 = |done: &[String]| {
-                    progress(0.5 + 0.5 * done.len() as f32 / total as f32, format!("Traduction anglais → {target} (NLLB) {}/{}", done.len(), total));
-                    on_chunk(&rejoin(done));
-                };
-                nllb_translate(&nllb_dir, &english, "en", target, progress, cancel, &mut step2)?
-            }
-        }
-        None => {
-            let mut step = |done: &[String]| {
-                progress(done.len() as f32 / total as f32, format!("Traduction locale {}/{}", done.len(), total));
-                on_chunk(&rejoin(done));
-            };
-            nllb_translate(&nllb_dir, &flat, source, target, progress, cancel, &mut step)?
-        }
-    };
-    *LAST_USE.lock().unwrap() = Some(std::time::Instant::now());
-    Ok(rejoin(&translated))
+        *LAST_USE.lock().unwrap() = Some(std::time::Instant::now());
+        memo.done().extend(missing.into_iter().zip(translated));
+    }
+    lines.iter().map(|l| recall(l, source, target, memo).ok_or_else(|| anyhow!("phrase non traduite"))).collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::split_sentences;
+    use super::*;
+
+    #[test]
+    fn thread_count_scales_with_cores() {
+        assert_eq!([1, 4, 8, 10, 12, 15, 24].map(super::threads), [1, 4, 8, 8, 9, 12, 12]);
+    }
 
     #[test]
     fn cjk_final_period() {
         assert_eq!(super::fix_punctuation("明天我会在车站等你.", "zh"), "明天我会在车站等你。");
         assert_eq!(super::fix_punctuation("Hello.", "fr"), "Hello.");
+    }
+
+    fn line(text: &str) -> Line {
+        Line { text: text.into(), ..Default::default() }
+    }
+
+    fn know(memo: &Memo, l: &Line, translations: &[&str]) {
+        let units = memo.units(l, "en", "fr");
+        memo.done().extend(units.into_iter().zip(translations.iter().map(|t| t.to_string())));
+    }
+
+    #[test]
+    fn memo_skips_known_sentences() {
+        let memo = Memo::default();
+        know(&memo, &line("Hello."), &["Bonjour."]);
+        let lines = [line("Hello. Come here."), line("Come here."), line("")];
+        let missing: Vec<String> = missing_units(&lines, "en", "fr", &memo).into_iter().map(|u| u.text).collect();
+        assert_eq!(missing, ["Come here."]);
+        assert_eq!(recall(&lines[0], "en", "fr", &memo), None);
+        know(&memo, &line("Come here."), &["Viens ici."]);
+        assert_eq!(recall(&lines[0], "en", "fr", &memo).as_deref(), Some("Bonjour. Viens ici."));
+        assert_eq!(recall(&line(""), "en", "fr", &memo).as_deref(), Some(""));
+        // Tout est connu : aucun modèle n'est chargé (le dossier n'existe pas).
+        let quiet: super::Progress = std::sync::Arc::new(|_, _| {});
+        let out = super::translate_blocking("/absent".as_ref(), "1.3b", &lines, "en", "fr", &memo, &quiet, &Default::default());
+        assert_eq!(out.unwrap(), ["Bonjour. Viens ici.", "Viens ici.", ""]);
+    }
+
+    #[test]
+    fn voices_only_matter_in_arabic() {
+        let memo = Memo::default();
+        let by = |v| Line { speaker: v, listener: Some(Sex::Female), ..line("Yorgunum.") };
+        let both = [by(Some(Sex::Male)), by(Some(Sex::Female))];
+        assert_eq!(missing_units(&both, "tr", "ar", &memo).len(), 2);
+        assert_eq!(missing_units(&both, "tr", "fr", &memo).len(), 1);
+        // Une personne interpellée dans la phrase l'emporte sur la déduction par les voix.
+        let l = Line { text: "Gel, oğlum.".into(), ..by(Some(Sex::Male)) };
+        assert_eq!(memo.units(&l, "tr", "ar")[0].who, Some((Sex::Male, Sex::Male)));
+        // Interlocuteur inconnu : pas d'indice.
+        let l = Line { speaker: Some(Sex::Female), ..line("Yorgunum.") };
+        assert_eq!(memo.units(&l, "tr", "ar")[0].who, None);
+    }
+
+    #[test]
+    fn arabic_is_tidied() {
+        assert_eq!(tidy_arabic("(آليا) ، أين أنتِ ؟", "Alya, neredesin?"), "آليا، أين أنتِ؟");
+        assert_eq!(tidy_arabic("نعم (ضحك)", "Evet (gülüyor)"), "نعم (ضحك)");
+        assert_eq!(tidy_arabic("\"أنتِ محقة\".", "Haklısın."), "أنتِ محقة.");
+    }
+
+    #[test]
+    fn english_titles_do_not_end_a_sentence() {
+        assert_eq!(split_english("Come here, Mr. Ferit. We need to talk."), ["Come here, Mr. Ferit.", "We need to talk."]);
     }
 
     #[test]

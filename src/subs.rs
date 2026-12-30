@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::voice::Sex;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Cue {
     /// Début en secondes.
@@ -12,11 +14,14 @@ pub struct Cue {
     pub text: String,
     /// Texte dans la langue d'origine.
     pub orig: String,
+    /// Voix d'homme ou de femme, quand la transcription locale a pu l'entendre.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<Sex>,
 }
 
 impl Cue {
     fn new(start: f64, end: f64, text: String) -> Self {
-        Self { start, end, orig: text.clone(), text }
+        Self { start, end, orig: text.clone(), text, voice: None }
     }
 }
 
@@ -174,6 +179,47 @@ fn units(text: &str) -> (Vec<String>, &'static str) {
     (text.graphemes(true).filter(|g| !g.trim().is_empty()).map(String::from).collect(), "")
 }
 
+/// Whisper oublie parfois toute ponctuation : un segment turc sans point final, suivi d'un segment
+/// qui commence par une majuscule, finit une phrase. Sans ce point, plusieurs phrases (parfois de
+/// personnes différentes) seraient traduites d'un bloc.
+///
+/// Il entend aussi « öldün mü kaldın mı » (« es-tu mort ou vif ? ») à la première personne.
+///
+/// Enfin, il écorche les prénoms dits seuls (voir [`crate::names::repair_lone`]).
+pub fn repair_turkish(cues: &mut [Cue]) {
+    let names = crate::names::repair_lone(cues.iter().map(|c| c.orig.as_str()));
+    for (c, line) in cues.iter_mut().zip(names) {
+        if let Some(line) = line {
+            c.text = line.clone();
+            c.orig = line;
+        }
+    }
+    for c in cues.iter_mut() {
+        for (heard, said) in [("ldüm mü kaldım mı", "ldün mü kaldın mı"), ("ldüm mü kaldı mı", "ldün mü kaldın mı")] {
+            if c.orig.contains(heard) {
+                c.orig = c.orig.replace(heard, said);
+                c.text = c.orig.clone();
+            }
+        }
+    }
+    for i in 1..cues.len() {
+        let (a, b) = cues.split_at_mut(i);
+        let (prev, next) = (&mut a[i - 1], &b[0]);
+        let starts = next.orig.trim_start().starts_with(char::is_uppercase) && !crate::names::starts_with_name(&next.orig);
+        // Au-delà de 30 s, la suite n'est pas encore transcrite (voir [`is_open`]).
+        let follows = next.start - prev.end < 30.0;
+        if starts && follows && prev.orig.trim_end().ends_with(char::is_alphanumeric) {
+            prev.orig = format!("{}.", prev.orig.trim_end());
+            prev.text = prev.orig.clone();
+        }
+    }
+}
+
+/// Deux voix différentes : ce ne sont pas les mots d'une même personne.
+fn other_voice(a: &Cue, b: &Cue) -> bool {
+    a.voice.zip(b.voice).is_some_and(|(a, b)| a != b)
+}
+
 /// Regroupe les fragments très courts (auto-captions mot à mot) en lignes lisibles.
 /// Les lignes restent courtes (~2 lignes à l'écran, ≤ 5 s) pour rester calées sur la voix :
 /// le contexte nécessaire à la traduction est reconstitué à part, par [`translation_groups`].
@@ -185,11 +231,13 @@ pub fn merge_short(cues: Vec<Cue>) -> Vec<Cue> {
         if let Some(last) = out.last_mut() {
             let fits = display_width(&last.orig) + display_width(&cue.orig) < MAX_CHARS
                 && cue.end - last.start <= MAX_SECS
-                && cue.start - last.end < 1.0;
+                && cue.start - last.end < 1.0
+                && !other_voice(last, &cue);
             if fits && !ends_sentence(&last.orig) {
                 last.orig = format!("{} {}", last.orig, cue.orig);
                 last.text = last.orig.clone();
                 last.end = cue.end;
+                last.voice = one_voice([last.voice, cue.voice]);
                 continue;
             }
         }
@@ -198,13 +246,37 @@ pub fn merge_short(cues: Vec<Cue>) -> Vec<Cue> {
     out
 }
 
+/// La voix commune à plusieurs morceaux ; `None` s'ils se contredisent.
+fn one_voice(voices: impl IntoIterator<Item = Option<Sex>>) -> Option<Sex> {
+    let mut known = voices.into_iter().flatten();
+    let first = known.next()?;
+    known.all(|v| v == first).then_some(first)
+}
+
+/// Pour chaque groupe : qui parle, et à qui (déduit de la réplique la plus proche dite par une
+/// voix de l'autre genre, à moins de 10 s : dans un dialogue, c'est l'interlocuteur).
+pub fn speakers(cues: &[Cue], groups: &[std::ops::Range<usize>]) -> Vec<(Option<Sex>, Option<Sex>)> {
+    const NEAR: f64 = 10.0;
+    let voices: Vec<Option<Sex>> = groups.iter().map(|g| one_voice(cues[g.clone()].iter().map(|c| c.voice))).collect();
+    let answered = |i: usize| {
+        let me = voices[i]?;
+        let (start, end) = (cues[groups[i].start].start, cues[groups[i].end - 1].end);
+        let before = (0..i).rev().take_while(|&j| start - cues[groups[j].end - 1].end < NEAR);
+        let after = (i + 1..groups.len()).take_while(|&j| cues[groups[j].start].start - end < NEAR);
+        before.chain(after).find_map(|j| voices[j].filter(|&v| v != me))
+    };
+    (0..groups.len()).map(|i| (voices[i], answered(i))).collect()
+}
+
+/// Silence (s) qui sépare deux unités de traduction.
+const PAUSE: f64 = 1.2;
+
 /// Découpe les cues en unités de traduction : des phrases entières quand la ponctuation le
 /// permet, sinon des blocs bornés par les pauses de la voix. Traduire une ligne isolée (souvent
 /// une moitié de phrase) donne des contresens ; traduire la phrase entière, beaucoup moins.
 pub fn translation_groups(cues: &[Cue]) -> Vec<std::ops::Range<usize>> {
     const MAX_CHARS: usize = 160;
     const MAX_SECS: f64 = 10.0;
-    const PAUSE: f64 = 1.2;
     let mut groups = Vec::new();
     let mut start = 0;
     let mut chars = 0;
@@ -213,6 +285,7 @@ pub fn translation_groups(cues: &[Cue]) -> Vec<std::ops::Range<usize>> {
         if i > start {
             let prev = &cues[i - 1];
             let split = ends_sentence(&prev.orig)
+                || other_voice(prev, c)
                 || c.start - prev.end > PAUSE
                 || chars + n > MAX_CHARS
                 || c.end - cues[start].start > MAX_SECS;
@@ -228,6 +301,14 @@ pub fn translation_groups(cues: &[Cue]) -> Vec<std::ops::Range<usize>> {
         groups.push(start..cues.len());
     }
     groups
+}
+
+/// Phrase peut-être inachevée : pas de ponctuation finale, et la suite n'est pas transcrite
+/// (rien après, ou seulement une autre zone de la vidéo, à plus d'une fenêtre Whisper de 30 s).
+/// Pendant la transcription, on attend la suite plutôt que de traduire une moitié de phrase.
+pub fn is_open(cues: &[Cue], group: &std::ops::Range<usize>) -> bool {
+    let last = &cues[group.end - 1];
+    !ends_sentence(&last.orig) && cues.get(group.end).is_none_or(|n| n.start - last.end > 30.0)
 }
 
 /// Texte source d'un groupe, sur une seule ligne.
@@ -322,6 +403,8 @@ mod tests {
             Cue::new(5.0, 6.0, "tomorrow".into()),
         ];
         assert_eq!(translation_groups(&cues), [0..2, 2..3, 3..4]);
+        // « Come back » est suivi d'un silence, pas d'un trou : la phrase est finie.
+        assert!(!is_open(&cues, &(0..2)) && !is_open(&cues, &(2..3)) && is_open(&cues, &(3..4)));
         assert_eq!(group_text(&cues[0..2]), "I don't know why you left.");
     }
 
@@ -348,7 +431,7 @@ mod script_tests {
     use super::*;
 
     fn cue(s: f64, e: f64, t: &str) -> Cue {
-        Cue { start: s, end: e, text: t.into(), orig: t.into() }
+        Cue { start: s, end: e, text: t.into(), orig: t.into(), voice: None }
     }
 
     #[test]
@@ -376,5 +459,37 @@ mod script_tests {
         assert_eq!(display_width("ab"), 2);
         assert_eq!(display_width("日本"), 4);
         assert!(ends_sentence("ありがとう。") && ends_sentence("क्या हाल है।") && ends_sentence("好吗？"));
+    }
+
+    #[test]
+    fn missing_periods_and_voices_split_lines() {
+        use Sex::{Female as F, Male as M};
+        let say = |s: f64, t: &str, v| Cue { voice: v, ..cue(s, s + 1.0, t) };
+        let mut cues = vec![
+            say(0.0, "neden yaptın", Some(F)),
+            say(1.0, "Sebebini oğlun", Some(M)),
+            say(2.0, "Cihan bilir", Some(M)),
+            say(3.0, "ama söylemez", Some(F)),
+        ];
+        repair_turkish(&mut cues);
+        let texts: Vec<&str> = cues.iter().map(|c| c.orig.as_str()).collect();
+        let mut idiom = [say(0.0, "Öldüm mü kaldı mı diye koştum geldim.", None)];
+        repair_turkish(&mut idiom);
+        assert_eq!(idiom[0].orig, "Öldün mü kaldın mı diye koştum geldim.");
+        // « Cihan » : une majuscule de prénom ne commence pas forcément une phrase.
+        assert_eq!(texts, ["neden yaptın.", "Sebebini oğlun", "Cihan bilir", "ama söylemez"]);
+        assert_eq!(translation_groups(&cues), [0..1, 1..3, 3..4]);
+        assert_eq!(merge_short(cues).len(), 3);
+    }
+
+    #[test]
+    fn dialogue_tells_who_talks_to_whom() {
+        use Sex::{Female as F, Male as M};
+        let say = |s: f64, v| Cue { voice: v, ..cue(s, s + 1.0, "Tamam.") };
+        let cues = [say(0.0, Some(M)), say(2.0, Some(F)), say(4.0, None), say(30.0, Some(F))];
+        let groups = translation_groups(&cues);
+        assert_eq!(speakers(&cues, &groups), [(Some(M), Some(F)), (Some(F), Some(M)), (None, None), (Some(F), None)]);
+        assert_eq!(one_voice([Some(M), None, Some(F)]), None);
+        assert_eq!(one_voice([None, Some(F)]), Some(F));
     }
 }
